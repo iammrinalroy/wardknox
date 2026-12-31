@@ -53,7 +53,7 @@ cargo build --release -p wardknox-agent
 # LLM triage service
 cd llm
 pip install -r requirements.txt
-pytest
+python -m pytest -v
 uvicorn app.main:app --port 8090
 
 # Web dashboard

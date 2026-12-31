@@ -25,7 +25,7 @@ npm run build
 # 3. LLM triage security tests
 cd ../llm
 pip install -r requirements.txt
-pytest
+python -m pytest -v
 ```
 
 ### Adding Detection Rules
