@@ -1,0 +1,27 @@
+# Build artifacts
+/target
+web/node_modules
+web/.next
+web/out
+web/tsconfig.tsbuildinfo
+llm/__pycache__
+llm/.venv
+*.pyc
+
+# Local secrets & state
+.env
+llm/.env
+llm/.runtime_llm_config.json
+.runtime_platform_config.json
+server/.runtime_platform_config.json
+certs/
+*.pem
+*.key
+*.db
+*.db-shm
+*.db-wal
+wardknox-spool.sqlite*
+
+# OS
+.DS_Store
+Thumbs.db

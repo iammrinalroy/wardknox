@@ -1,0 +1,28 @@
+id: vibe-coded-exposure
+title: Exposed Secret File or Public Database Port
+severity: high
+status: alert_only
+response_level: 0
+default_action: observe
+mitre_attack:
+  - T1552.001
+  - T1133
+platforms:
+  - linux
+  - windows
+description: Posture check finding typical of AI-generated / rapidly shipped web apps—exposed .env/.git in web root or database listening on 0.0.0.0.
+detection:
+  category: posture
+  match:
+    any:
+      - field: finding_type
+        equals: "exposed_env"
+      - field: finding_type
+        equals: "exposed_git"
+      - field: finding_type
+        equals: "public_db_port"
+      - field: finding_type
+        equals: "ssh_password_auth_enabled"
+      - field: finding_type
+        equals: "missing_tls"
+remediation: Remove secret files from public web roots, rotate leaked credentials immediately, and bind databases to localhost or private VPC interfaces.

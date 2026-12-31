@@ -1,0 +1,110 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: wardknox
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wardknox}
+      POSTGRES_DB: wardknox
+    # Bound to localhost only — never expose PostgreSQL to the public internet
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./server/migrations/001_postgres_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wardknox"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    environment:
+      CLICKHOUSE_DB: wardknox
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ports:
+      - "127.0.0.1:8123:8123"
+    volumes:
+      - ch_data:/var/lib/clickhouse
+      - ./server/migrations/002_clickhouse_init.sql:/docker-entrypoint-initdb.d/002_init.sql:ro
+    restart: unless-stopped
+
+  nats:
+    image: nats:2.10-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports:
+      - "127.0.0.1:4222:4222"
+    volumes:
+      - nats_data:/data
+    restart: unless-stopped
+
+  llm:
+    build:
+      context: ./llm
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-qwen2.5:7b-instruct}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+      LLM_INTERNAL_API_KEY: ${LLM_INTERNAL_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LLM_REDACT_PII: ${LLM_REDACT_PII:-true}
+      LLM_MASK_IPS: ${LLM_MASK_IPS:-false}
+      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-low}
+      ALLOW_CROSS_BORDER_LLM: ${ALLOW_CROSS_BORDER_LLM:-false}
+      ALLOW_PRIVATE_LLM_URL: ${ALLOW_PRIVATE_LLM_URL:-false}
+      DATA_RESIDENCY_REGION: ${DATA_RESIDENCY_REGION:-IN}
+      WARDKNOX_ENV: ${WARDKNOX_ENV:-production}
+    # Internal-only by default; bind to localhost only for local debugging
+    ports:
+      - "127.0.0.1:8090:8090"
+    restart: unless-stopped
+
+  server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    env_file:
+      - .env
+    environment:
+      WARDKNOX_ENV: ${WARDKNOX_ENV:-production}
+      DATABASE_URL: postgres://wardknox:${POSTGRES_PASSWORD:-wardknox}@postgres:5432/wardknox
+      CLICKHOUSE_URL: http://clickhouse:8123
+      NATS_URL: nats://nats:4222
+      LLM_SERVICE_URL: http://llm:8090
+      LLM_INTERNAL_API_KEY: ${LLM_INTERNAL_API_KEY:-}
+      WARDKNOX_MASTER_KEY: ${WARDKNOX_MASTER_KEY:-}
+      DATA_RESIDENCY_REGION: ${DATA_RESIDENCY_REGION:-IN}
+      ALLOW_CROSS_BORDER_LLM: ${ALLOW_CROSS_BORDER_LLM:-false}
+      ALERT_REDACT_PII: ${ALERT_REDACT_PII:-true}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      llm:
+        condition: service_started
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./web
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8080}
+      WARDKNOX_INTERNAL_API_URL: http://server:8080
+      LLM_SERVICE_URL: http://llm:8090
+      LLM_INTERNAL_API_KEY: ${LLM_INTERNAL_API_KEY:-}
+      WARDKNOX_ADMIN_API_KEY: ${WARDKNOX_ADMIN_API_KEY:-}
+      WARDKNOX_DASHBOARD_PASSWORD: ${WARDKNOX_DASHBOARD_PASSWORD:-}
+      WARDKNOX_DEMO_FALLBACK: "false"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - server
+    restart: unless-stopped
+
+volumes:
+  pg_data:
+  ch_data:
+  nats_data:

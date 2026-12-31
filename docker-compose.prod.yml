@@ -1,0 +1,195 @@
+# Production & On-Prem Docker Compose stack for Ubuntu 22.04 / 24.04
+# Exposes ONLY Caddy (80/443) publicly; all databases, NATS, LLM, and app services stay private.
+#
+# Usage:
+#   cp .env.example .env   # fill in strong random secrets + WARDKNOX_DOMAIN
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# Optional air-gapped local Ollama (DPDP/on-prem strict mode):
+#   docker compose -f docker-compose.prod.yml --profile local-llm up -d --build
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      WARDKNOX_DOMAIN: ${WARDKNOX_DOMAIN:?Set WARDKNOX_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+      - server
+    networks:
+      - wardknox_net
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: wardknox
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: wardknox
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./server/migrations/001_postgres_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wardknox"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - wardknox_net
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: wardknox
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - ch_data:/var/lib/clickhouse
+      - ./server/migrations/002_clickhouse_init.sql:/docker-entrypoint-initdb.d/002_init.sql:ro
+    networks:
+      - wardknox_net
+
+  nats:
+    image: nats:2.10-alpine
+    restart: unless-stopped
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - nats_data:/data
+    networks:
+      - wardknox_net
+
+  # Optional on-prem / air-gapped Ollama service (`--profile local-llm`)
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["local-llm"]
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - wardknox_net
+
+  llm:
+    build:
+      context: ./llm
+    restart: unless-stopped
+    environment:
+      WARDKNOX_ENV: production
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-qwen2.5:7b-instruct}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://ollama:11434/v1}
+      LLM_INTERNAL_API_KEY: ${LLM_INTERNAL_API_KEY:?Set LLM_INTERNAL_API_KEY in .env}
+      LLM_RUNTIME_CONFIG_PATH: /data/llm/.runtime_llm_config.json
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LLM_REDACT_PII: "true"
+      LLM_MASK_IPS: ${LLM_MASK_IPS:-true}
+      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-low}
+      ALLOW_CROSS_BORDER_LLM: ${ALLOW_CROSS_BORDER_LLM:-false}
+      ALLOW_PRIVATE_LLM_URL: ${ALLOW_PRIVATE_LLM_URL:-false}
+      DATA_RESIDENCY_REGION: ${DATA_RESIDENCY_REGION:-IN}
+    volumes:
+      - llm_runtime_config:/data/llm
+    networks:
+      - wardknox_net
+
+  server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    restart: unless-stopped
+    environment:
+      WARDKNOX_ENV: production
+      WARDKNOX_BIND_ADDR: 0.0.0.0:8080
+      WARDKNOX_PUBLIC_URL: https://${WARDKNOX_DOMAIN}
+      WARDKNOX_CORS_ORIGIN: https://${WARDKNOX_DOMAIN}
+      WARDKNOX_ADMIN_API_KEY: ${WARDKNOX_ADMIN_API_KEY:?Set WARDKNOX_ADMIN_API_KEY in .env}
+      WARDKNOX_SIGNING_KEY_HEX: ${WARDKNOX_SIGNING_KEY_HEX:?Set WARDKNOX_SIGNING_KEY_HEX in .env}
+      WARDKNOX_MASTER_KEY: ${WARDKNOX_MASTER_KEY:?Set WARDKNOX_MASTER_KEY in .env}
+      WARDKNOX_RUNTIME_CONFIG_PATH: /data/runtime/.runtime_platform_config.json
+      WARDKNOX_RELEASES_DIR: /data/releases
+      WARDKNOX_RULES_DIR: /data/rules
+      DATABASE_URL: postgres://wardknox:${POSTGRES_PASSWORD}@postgres:5432/wardknox
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DATABASE: wardknox
+      NATS_URL: nats://nats:4222
+      LLM_SERVICE_URL: http://llm:8090
+      LLM_INTERNAL_API_KEY: ${LLM_INTERNAL_API_KEY}
+      DATA_RESIDENCY_REGION: ${DATA_RESIDENCY_REGION:-IN}
+      DATA_RETENTION_SECURITY_LOGS_DAYS: ${DATA_RETENTION_SECURITY_LOGS_DAYS:-365}
+      PERSONAL_DATA_RETENTION_DAYS: ${PERSONAL_DATA_RETENTION_DAYS:-90}
+      GRIEVANCE_SLA_DAYS: ${GRIEVANCE_SLA_DAYS:-30}
+      ALLOW_CROSS_BORDER_LLM: ${ALLOW_CROSS_BORDER_LLM:-false}
+      ALERT_REDACT_PII: "true"
+      ALLOW_PRIVATE_WEBHOOKS: "false"
+      AUTO_INVESTIGATE_ENABLED: ${AUTO_INVESTIGATE_ENABLED:-true}
+      AUTO_INVESTIGATE_MIN_SEVERITY: ${AUTO_INVESTIGATE_MIN_SEVERITY:-high}
+      MAX_INVESTIGATION_ROUNDS: ${MAX_INVESTIGATION_ROUNDS:-12}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-alerts@wardknox.local}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-Wardknox Security}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      WHATSAPP_PROVIDER: ${WHATSAPP_PROVIDER:-meta}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_WHATSAPP_FROM: ${TWILIO_WHATSAPP_FROM:-}
+      WEBHOOK_SIGNING_SECRET: ${WEBHOOK_SIGNING_SECRET:-}
+    volumes:
+      - runtime_config:/data/runtime
+      - agent_releases:/data/releases
+      - rules_data:/data/rules
+    depends_on:
+      postgres:
+        condition: service_healthy
+      llm:
+        condition: service_started
+    networks:
+      - wardknox_net
+
+  web:
+    build:
+      context: ./web
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: https://${WARDKNOX_DOMAIN}
+      WARDKNOX_INTERNAL_API_URL: http://server:8080
+      LLM_SERVICE_URL: http://llm:8090
+      LLM_INTERNAL_API_KEY: ${LLM_INTERNAL_API_KEY}
+      WARDKNOX_ADMIN_API_KEY: ${WARDKNOX_ADMIN_API_KEY}
+      WARDKNOX_SESSION_SECRET: ${WARDKNOX_SESSION_SECRET:-}
+      WARDKNOX_DASHBOARD_PASSWORD: ${WARDKNOX_DASHBOARD_PASSWORD:?Set WARDKNOX_DASHBOARD_PASSWORD in .env}
+      WARDKNOX_DEMO_FALLBACK: "false"
+    depends_on:
+      - server
+    networks:
+      - wardknox_net
+
+volumes:
+  pg_data:
+  ch_data:
+  nats_data:
+  caddy_data:
+  caddy_config:
+  runtime_config:
+  llm_runtime_config:
+  agent_releases:
+  rules_data:
+  ollama_data:
+
+networks:
+  wardknox_net:
+    driver: bridge

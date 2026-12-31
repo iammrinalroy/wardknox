@@ -1,0 +1,28 @@
+id: ransomware-behavior
+title: Ransomware Shadow Copy Deletion or Mass Rename
+severity: critical
+status: alert_only
+response_level: 2
+default_action: kill_process
+mitre_attack:
+  - T1490
+  - T1486
+platforms:
+  - linux
+  - windows
+description: Detects deletion of Windows Volume Shadow Copies or suspicious mass file-rename bursts.
+detection:
+  category: process
+  match:
+    any:
+      - field: cmdline
+        contains: "vssadmin delete shadows"
+      - field: cmdline
+        contains: "wbadmin delete catalog"
+      - field: cmdline
+        contains: "bcdedit /set {default} recoveryenabled no"
+      - field: cmdline
+        contains: "wmic shadowcopy delete"
+      - field: burst_tag
+        equals: "mass_file_rename"
+remediation: Immediately request Level 3 host isolation, verify offline backups, and preserve forensic evidence before remediation.

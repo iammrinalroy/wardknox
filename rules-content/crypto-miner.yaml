@@ -1,0 +1,30 @@
+id: crypto-miner
+title: Suspected Cryptocurrency Miner Activity
+severity: high
+status: alert_only
+response_level: 2
+default_action: quarantine_file
+mitre_attack:
+  - T1496
+platforms:
+  - linux
+  - windows
+description: Flags processes matching known mining CLI flags, miner binary names, or stratum pool connections.
+detection:
+  category: process
+  match:
+    any:
+      - field: process_name
+        in:
+          - xmrig
+          - minerd
+          - cpuminer
+          - t-rex
+          - lolminer
+      - field: cmdline
+        contains: "stratum+tcp://"
+      - field: cmdline
+        contains: "stratum+ssl://"
+      - field: cmdline
+        contains: "--donate-level="
+remediation: Quarantine the binary, terminate its process, rotate compromised credentials, and check cron/systemd or scheduled tasks for reinstallers.

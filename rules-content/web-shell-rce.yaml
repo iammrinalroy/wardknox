@@ -1,0 +1,36 @@
+id: web-shell-rce
+title: Web Server Process Spawns Shell
+severity: critical
+status: alert_only
+response_level: 2
+default_action: kill_process
+mitre_attack:
+  - T1505.003
+  - T1059
+platforms:
+  - linux
+  - windows
+description: Detects a web server or app runtime spawning an interactive shell (sh, bash, dash, cmd.exe, powershell.exe).
+detection:
+  category: process
+  match:
+    all:
+      - field: parent_name
+        in:
+          - nginx
+          - apache2
+          - httpd
+          - php-fpm
+          - node
+          - w3wp.exe
+          - iisexpress.exe
+      - field: process_name
+        in:
+          - sh
+          - bash
+          - dash
+          - zsh
+          - cmd.exe
+          - powershell.exe
+          - pwsh.exe
+remediation: Inspect web server access logs and recently modified web root files for uploaded web shells or RCE payloads. Note that Node apps occasionally spawn shells legitimately—baseline first.

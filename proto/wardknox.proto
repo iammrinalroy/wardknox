@@ -1,0 +1,100 @@
+syntax = "proto3";
+
+package wardknox.v1;
+
+// Outbound-only agent -> control plane contract.
+// Transport: gRPC over mTLS (tonic/prost) when built with the `grpc` feature
+// and `protoc`; the default runtime also supports the identical JSON schema
+// over HTTPS/mTLS so fresh checkouts compile without requiring `protoc`.
+
+service WardknoxIngest {
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc IngestBatch(IngestBatchRequest) returns (IngestBatchResponse);
+  rpc FetchCommands(FetchCommandsRequest) returns (FetchCommandsResponse);
+  rpc AckCommand(AckCommandRequest) returns (AckCommandResponse);
+}
+
+message EnrollRequest {
+  string enrollment_token = 1;
+  string hostname = 2;
+  string os = 3;
+  string os_version = 4;
+  string arch = 5;
+  string agent_version = 6;
+  string public_key_hex = 7;
+}
+
+message EnrollResponse {
+  string agent_id = 1;
+  string tenant_id = 2;
+  string client_cert_pem = 3;
+  string client_key_pem = 4;
+  string ca_cert_pem = 5;
+  string command_verify_pubkey_hex = 6;
+}
+
+message HeartbeatRequest {
+  string agent_id = 1;
+  int64 timestamp_unix_ms = 2;
+  double cpu_percent = 3;
+  double memory_percent = 4;
+  double disk_percent = 5;
+  uint64 uptime_secs = 6;
+  bool enforcement_enabled = 7;
+  bool kill_switch_active = 8;
+}
+
+message HeartbeatResponse {
+  bool ok = 1;
+  bool policy_changed = 2;
+  int64 server_time_unix_ms = 3;
+}
+
+message SecurityEvent {
+  string id = 1;
+  string agent_id = 2;
+  int64 timestamp_unix_ms = 3;
+  string category = 4; // health, inventory, process, network, auth, fim, log, posture, rule_match
+  string severity = 5; // info, low, medium, high, critical
+  string summary = 6;
+  string json_payload = 7;
+}
+
+message IngestBatchRequest {
+  string agent_id = 1;
+  repeated SecurityEvent events = 2;
+}
+
+message IngestBatchResponse {
+  uint32 accepted = 1;
+}
+
+message FetchCommandsRequest {
+  string agent_id = 1;
+}
+
+// Signed typed command — NO arbitrary shell strings allowed.
+message SignedCommand {
+  string command_id = 1;
+  string command_type = 2; // diagnose_* or respond_*
+  string params_json = 3;
+  int64 expires_at_unix_ms = 4;
+  string issued_by = 5;
+  string signature_hex = 6;
+}
+
+message FetchCommandsResponse {
+  repeated SignedCommand commands = 1;
+}
+
+message AckCommandRequest {
+  string agent_id = 1;
+  string command_id = 2;
+  string status = 3; // completed, dry_run, rejected, expired, failed
+  string result_json = 4;
+}
+
+message AckCommandResponse {
+  bool ok = 1;
+}

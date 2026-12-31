@@ -1,0 +1,29 @@
+id: persistence-change
+title: Persistence Mechanism Modified or Created
+severity: high
+status: alert_only
+response_level: 0
+default_action: observe
+mitre_attack:
+  - T1053
+  - T1098.004
+  - T1543.003
+platforms:
+  - linux
+  - windows
+description: Alerts on new cron jobs, systemd units, SSH authorized_keys edits, Windows new services (7045), or new local accounts (4720).
+detection:
+  category: fim
+  match:
+    any:
+      - field: path
+        contains: "authorized_keys"
+      - field: path
+        contains: "/etc/cron"
+      - field: path
+        contains: "/etc/systemd/system/"
+      - field: event_id
+        in:
+          - "7045"
+          - "4720"
+remediation: Review the file or account diff against approved change tickets before removing or disabling the persistence entry.

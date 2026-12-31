@@ -1,0 +1,26 @@
+id: brute-force-ssh-rdp
+title: SSH or RDP Brute Force Followed by Optional Success
+severity: high
+status: alert_only
+response_level: 1
+default_action: block_ip
+mitre_attack:
+  - T1110.001
+platforms:
+  - linux
+  - windows
+description: Detects repeated authentication failures (SSH or Windows Event ID 4625) from a single source IP within a short window.
+detection:
+  category: auth
+  match:
+    all:
+      - field: outcome
+        equals: failure
+  rate:
+    group_by: src_ip
+    threshold: 6
+    window_secs: 120
+safety:
+  block_ttl_secs: 3600
+  require_non_private_or_allow_test: true
+remediation: Verify the source IP, confirm SSH key-only auth / disable password logins, and enforce expiring firewall blocks once tuned.

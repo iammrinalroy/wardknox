@@ -1,0 +1,72 @@
+name: Release Agent Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-amd64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p wardknox-agent
+      - run: |
+          mkdir -p dist
+          cp target/release/wardknox-agent dist/wardknox-agent-linux-amd64
+          cd dist && sha256sum wardknox-agent-linux-amd64 > wardknox-agent-linux-amd64.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wardknox-agent-linux-amd64
+          path: dist/*
+
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p wardknox-agent
+      - run: |
+          mkdir -p dist
+          cp target/release/wardknox-agent dist/wardknox-agent-linux-arm64
+          cd dist && sha256sum wardknox-agent-linux-arm64 > wardknox-agent-linux-arm64.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wardknox-agent-linux-arm64
+          path: dist/*
+
+  build-windows-amd64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p wardknox-agent
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\wardknox-agent.exe dist\wardknox-agent-windows-amd64.exe
+          $hash = (Get-FileHash -Algorithm SHA256 dist\wardknox-agent-windows-amd64.exe).Hash.ToLower()
+          "$hash  wardknox-agent-windows-amd64.exe" | Set-Content -NoNewline dist\wardknox-agent-windows-amd64.exe.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wardknox-agent-windows-amd64
+          path: dist/*
+
+  publish-release:
+    needs: [build-linux-amd64, build-linux-arm64, build-windows-amd64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

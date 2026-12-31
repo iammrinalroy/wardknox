@@ -1,0 +1,32 @@
+id: bot-web-attack
+title: Web Path Scanning, SQLi or Path Traversal Probe
+severity: medium
+status: alert_only
+response_level: 1
+default_action: block_ip
+mitre_attack:
+  - T1190
+  - T1595.002
+platforms:
+  - linux
+  - windows
+description: Detects repeated path traversal, sensitive-file probes (.env, .git, wp-login), or SQL injection payloads in web access logs.
+detection:
+  category: log
+  match:
+    any:
+      - field: message
+        contains: "../etc/passwd"
+      - field: message
+        contains: "/.env"
+      - field: message
+        contains: "/.git/config"
+      - field: message
+        contains: "UNION SELECT"
+      - field: message
+        contains: "%2e%2e%2f"
+  rate:
+    group_by: src_ip
+    threshold: 4
+    window_secs: 60
+remediation: Confirm whether the request hit a reverse proxy/CDN IP (block at WAF/CDN if so) and verify sensitive files are outside the web root.

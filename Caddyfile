@@ -1,0 +1,25 @@
+# Automatic HTTPS reverse proxy for Wardknox (On-Prem / Ubuntu Production)
+# Replace WARDKNOX_DOMAIN in .env (e.g. wardknox.yourdomain.com)
+
+{$WARDKNOX_DOMAIN} {
+    encode gzip zstd
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Strict-Transport-Security "max-age=63072000; includeSubDomains"
+        -Server
+    }
+
+    # Agent telemetry, control-plane API, health, and one-line installers -> Rust server
+    @backend path /api/v1/* /install/* /health
+    handle @backend {
+        reverse_proxy server:8080
+    }
+
+    # Everything else (dashboard + Next.js /api/wardknox/* + /api/auth/*) -> web
+    handle {
+        reverse_proxy web:3000
+    }
+}

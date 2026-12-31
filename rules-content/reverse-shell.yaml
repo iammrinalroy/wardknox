@@ -1,0 +1,30 @@
+id: reverse-shell
+title: Suspicious Reverse Shell Command Line
+severity: critical
+status: alert_only
+response_level: 2
+default_action: kill_process
+mitre_attack:
+  - T1059.004
+  - T1059.001
+platforms:
+  - linux
+  - windows
+description: Detects common reverse-shell patterns combining shell redirection or socket connectors in process command lines.
+detection:
+  category: process
+  match:
+    any:
+      - field: cmdline
+        contains: "/dev/tcp/"
+      - field: cmdline
+        contains: "nc -e "
+      - field: cmdline
+        contains: "ncat -e "
+      - field: cmdline
+        contains: "socat exec:"
+      - field: cmdline
+        contains: "New-Object System.Net.Sockets.TCPClient"
+      - field: cmdline
+        contains: "bash -i >& /dev/tcp"
+remediation: Terminate the offending process tree, block the destination IP with expiry, and inspect parent process ancestry and persistence hooks.
