@@ -21,7 +21,8 @@ use anyhow::{bail, Context, Result};
 use responder::FirewallAndHostAdapter;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::Command;
@@ -228,8 +229,40 @@ fn hash_file_capped(path: &Path) -> Option<(String, u64)> {
     if !meta.is_file() || meta.len() > 50 * 1024 * 1024 {
         return None;
     }
-    let data = fs::read(path).ok()?;
-    Some((hex::encode(Sha256::digest(&data)), meta.len()))
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > 50 * 1024 * 1024 {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some((hex::encode(hasher.finalize()), total))
+}
+
+fn tail_file_win(path: &Path, lines: usize) -> Result<Vec<String>> {
+    const MAX_TAIL_BYTES: u64 = 256 * 1024;
+    let mut file = File::open(path).with_context(|| format!("reading {:?}", path))?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start_pos = len.saturating_sub(MAX_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start_pos))?;
+    let mut buf = Vec::with_capacity((len - start_pos) as usize);
+    file.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut raw_lines: Vec<&str> = text.lines().collect();
+    if start_pos > 0 && !raw_lines.is_empty() {
+        raw_lines.remove(0);
+    }
+    let start = raw_lines.len().saturating_sub(lines);
+    Ok(raw_lines[start..].iter().map(|l| redact_sensitive(l)).collect())
 }
 
 /// Executes ONLY allowlisted, read-only diagnostic commands on Windows.
@@ -360,23 +393,30 @@ pub fn run_diagnostic(cmd: &DiagnosticCommand) -> Result<serde_json::Value> {
             if is_sensitive_read_path(path) || !path.to_ascii_lowercase().ends_with(".log") {
                 bail!("TailWebLog only permits non-sensitive .log files");
             }
-            let text = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-            let all: Vec<String> = text.lines().map(redact_sensitive).collect();
-            let start = all.len().saturating_sub((*lines).min(200));
-            Ok(serde_json::json!({ "path": path, "lines": &all[start..] }))
+            let canonical = fs::canonicalize(Path::new(path))
+                .with_context(|| format!("resolving {path}"))?;
+            let raw_canonical = canonical.to_string_lossy();
+            let normalized = strip_windows_extended_prefix(&raw_canonical);
+            if is_sensitive_read_path(normalized) || !normalized.to_ascii_lowercase().ends_with(".log") {
+                bail!("TailWebLog refused symlink targeting sensitive or non-.log path");
+            }
+            let clean_lines = tail_file_win(&canonical, (*lines).min(200))?;
+            Ok(serde_json::json!({ "path": path, "lines": clean_lines }))
         }
         DiagnosticCommand::InspectFileHash { path } => {
             if is_sensitive_read_path(path) {
                 bail!("refused to inspect sensitive secret/config path: {path}");
             }
-            let p = Path::new(path);
-            let meta = fs::metadata(p).with_context(|| format!("stat {path}"))?;
-            if !meta.is_file() || meta.len() > 50 * 1024 * 1024 {
-                bail!("file is not a regular file or exceeds 50 MiB hash limit");
+            let canonical = fs::canonicalize(Path::new(path))
+                .with_context(|| format!("resolving {path}"))?;
+            let raw_canonical = canonical.to_string_lossy();
+            let normalized = strip_windows_extended_prefix(&raw_canonical);
+            if is_sensitive_read_path(normalized) {
+                bail!("refused to inspect symlink targeting sensitive path: {path}");
             }
-            let data = fs::read(p).with_context(|| format!("reading {path}"))?;
-            let hash = hex::encode(Sha256::digest(&data));
-            Ok(serde_json::json!({ "path": path, "sha256": hash, "bytes": data.len() }))
+            let (hash, bytes) = hash_file_capped(&canonical)
+                .ok_or_else(|| anyhow::anyhow!("file is not a regular file or exceeds 50 MiB hash limit"))?;
+            Ok(serde_json::json!({ "path": path, "sha256": hash, "bytes": bytes }))
         }
         DiagnosticCommand::InspectFileSnippet { path, lines } => {
             if is_sensitive_read_path(path) {
@@ -397,14 +437,25 @@ pub fn run_diagnostic(cmd: &DiagnosticCommand) -> Result<serde_json::Value> {
             if !is_allowed_recent_dir(dir) {
                 bail!("ListRecentFiles only permits safe high-signal directories (e.g. C:\\Windows\\Temp, C:\\Temp, C:\\inetpub\\wwwroot, C:\\Users\\Public)");
             }
+            let canonical_dir = fs::canonicalize(Path::new(dir))
+                .with_context(|| format!("resolving {dir}"))?;
+            let raw_dir = canonical_dir.to_string_lossy();
+            let norm_dir = strip_windows_extended_prefix(&raw_dir);
+            if !is_allowed_recent_dir(norm_dir) {
+                bail!("ListRecentFiles refused symlink escaping allowed directories");
+            }
             let cutoff = std::time::SystemTime::now()
                 - std::time::Duration::from_secs((*hours).clamp(1, 168) * 3600);
             let mut items = Vec::new();
-            if let Ok(entries) = fs::read_dir(dir) {
+            if let Ok(entries) = fs::read_dir(&canonical_dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     let name = p.to_string_lossy().to_string();
                     if is_sensitive_read_path(&name) {
+                        continue;
+                    }
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() {
                         continue;
                     }
                     let Ok(meta) = entry.metadata() else { continue };
@@ -769,5 +820,38 @@ impl FirewallAndHostAdapter for WindowsFirewallAdapter {
             bail!("sc stop failed for {service_name}");
         }
         Ok(format!("stopped Windows service {service_name}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn tail_and_hash_stream_on_windows() {
+        let dir = std::env::temp_dir().join(format!("wk_win_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("app.log");
+        let mut f = File::create(&path).unwrap();
+        for i in 0..250 {
+            writeln!(f, "entry-{i}").unwrap();
+        }
+        drop(f);
+
+        let tailed = tail_file_win(&path, 2).unwrap();
+        assert_eq!(tailed, vec!["entry-248", "entry-249"]);
+
+        let (hash, bytes) = hash_file_capped(&path).unwrap();
+        assert_eq!(hash.len(), 64);
+        assert!(bytes > 1000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocks_sensitive_and_traversal_paths() {
+        assert!(is_sensitive_read_path(r"C:\app\.env"));
+        assert!(is_sensitive_read_path(r"C:\inetpub\wwwroot\..\..\Windows\win.ini"));
+        assert!(!is_sensitive_read_path(r"C:\inetpub\wwwroot\logs\access.log"));
     }
 }

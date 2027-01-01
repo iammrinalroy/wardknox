@@ -15,6 +15,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
 
+  ebpf:
+    name: Linux eBPF Bytecode & Loader Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Install prebuilt bpf-linker and zstd
+        run: |
+          sudo apt-get update && sudo apt-get install -y zstd
+          curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
+            | sudo tar --zstd -xf - -C /usr/local/bin
+          bpf-linker --version
+      - name: Build eBPF ELF bytecode
+        working-directory: crates/sensor-linux-ebpf
+        run: cargo +nightly build --release --target bpfel-unknown-none -Z build-std=core
+      - name: Build agent with eBPF loader enabled
+        run: cargo build --release -p wardknox-agent --features sensor-linux/ebpf
+
   web:
     name: Web Typecheck & Build
     runs-on: ubuntu-latest

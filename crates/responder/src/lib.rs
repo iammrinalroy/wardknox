@@ -182,6 +182,18 @@ impl<A: FirewallAndHostAdapter> Responder<A> {
         self.mode = mode;
     }
 
+    /// Rehydrates persisted undo handles from disk after an agent restart
+    /// so expiring IP blocks and reversible quarantines remain intact.
+    pub fn restore_undo_handles(&mut self, handles: Vec<UndoHandle>) {
+        for h in handles {
+            self.undo_registry.insert(h.undo_id.clone(), h);
+        }
+    }
+
+    pub fn active_undo_count(&self) -> usize {
+        self.undo_registry.len()
+    }
+
     pub fn is_protected_ip(&self, ip: &str) -> bool {
         if self.safety.protected_ips.iter().any(|p| p == ip) {
             return true;
@@ -461,9 +473,12 @@ impl<A: FirewallAndHostAdapter> Responder<A> {
         }
     }
 
-    /// Automatically removes expired IP blocks (ensures TTL expiry works on Windows
-    /// as well as Linux).
-    pub fn expire_due_blocks(&mut self, now: DateTime<Utc>) -> Vec<ActionOutcome> {
+    /// Automatically removes expired IP blocks and returns `(undo_id, outcome)` pairs
+    /// so callers can delete persisted undo handles from disk.
+    pub fn expire_due_blocks_with_ids(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> Vec<(String, ActionOutcome)> {
         let expired_ids: Vec<String> = self
             .undo_registry
             .iter()
@@ -475,9 +490,19 @@ impl<A: FirewallAndHostAdapter> Responder<A> {
             .collect();
         let mut outcomes = Vec::new();
         for id in expired_ids {
-            outcomes.push(self.execute_undo(&id, now));
+            let outcome = self.execute_undo(&id, now);
+            outcomes.push((id, outcome));
         }
         outcomes
+    }
+
+    /// Automatically removes expired IP blocks (ensures TTL expiry works on Windows
+    /// as well as Linux).
+    pub fn expire_due_blocks(&mut self, now: DateTime<Utc>) -> Vec<ActionOutcome> {
+        self.expire_due_blocks_with_ids(now)
+            .into_iter()
+            .map(|(_, o)| o)
+            .collect()
     }
 }
 

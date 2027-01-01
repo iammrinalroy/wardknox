@@ -23,7 +23,8 @@ const ACTIONS = [
   "disable_user",
   "stop_service",
 ];
-const CATEGORIES = ["auth", "process", "network", "file", "posture", "rule_match"];
+const CATEGORIES = ["auth", "process", "network", "fim", "log", "file", "posture", "rule_match"];
+const NUMERIC_OPS = new Set(["gt", "gte", "lt", "lte"]);
 
 interface RuleFormState {
   rule_id: string;
@@ -114,6 +115,8 @@ function buildYamlPreview(f: RuleFormState): string {
       for (const v of c.value.split(",").map((s) => s.trim()).filter(Boolean)) {
         lines.push(`          - ${v}`);
       }
+    } else if (NUMERIC_OPS.has(c.op)) {
+      lines.push(`        ${c.op}: ${c.value}`);
     } else {
       lines.push(`        ${c.op}: "${c.value}"`);
     }
@@ -611,17 +614,32 @@ export default function RulesPage() {
                     <select
                       value={c.op}
                       onChange={(e) => updateCond(idx, { op: e.target.value as RuleCondition["op"] })}
-                      className="sm:col-span-2 px-2 py-1.5 rounded bg-obsidian-900 border border-slate-700 text-white"
+                      className="sm:col-span-3 px-2 py-1.5 rounded bg-obsidian-900 border border-slate-700 text-white"
                     >
                       <option value="equals">equals</option>
                       <option value="contains">contains</option>
+                      <option value="starts_with">starts_with</option>
+                      <option value="ends_with">ends_with</option>
+                      <option value="regex">regex</option>
                       <option value="in">in (list)</option>
+                      <option value="gt">gt (&gt;)</option>
+                      <option value="gte">gte (&ge;)</option>
+                      <option value="lt">lt (&lt;)</option>
+                      <option value="lte">lte (&le;)</option>
                     </select>
                     <input
                       value={c.value}
                       onChange={(e) => updateCond(idx, { value: e.target.value })}
-                      placeholder={c.op === "in" ? "sh, bash, cmd.exe" : "value"}
-                      className="sm:col-span-5 px-2.5 py-1.5 rounded bg-obsidian-900 border border-slate-700 text-white font-mono"
+                      placeholder={
+                        c.op === "in"
+                          ? "sh, bash, cmd.exe"
+                          : c.op === "regex"
+                          ? "(?i)(stratum|xmrig)"
+                          : NUMERIC_OPS.has(c.op)
+                          ? "80"
+                          : "value"
+                      }
+                      className="sm:col-span-4 px-2.5 py-1.5 rounded bg-obsidian-900 border border-slate-700 text-white font-mono"
                     />
                     <button
                       type="button"

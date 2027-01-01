@@ -20,7 +20,7 @@ use sqlx::{PgPool, Row};
 use std::num::NonZeroU32;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const PBKDF2_ITERS: u32 = 100_000;
+const PBKDF2_ITERS: u32 = 600_000;
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 pub const VALID_ROLES: &[&str] = &["admin", "analyst", "viewer"];
 

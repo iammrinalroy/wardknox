@@ -15,11 +15,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p wardknox-agent
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Install prebuilt bpf-linker
+        run: |
+          sudo apt-get update && sudo apt-get install -y zstd
+          curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
+            | sudo tar --zstd -xf - -C /usr/local/bin
+      - name: Build eBPF bytecode
+        working-directory: crates/sensor-linux-ebpf
+        run: cargo +nightly build --release --target bpfel-unknown-none -Z build-std=core
+      - run: cargo build --release -p wardknox-agent --features sensor-linux/ebpf
       - run: |
           mkdir -p dist
           cp target/release/wardknox-agent dist/wardknox-agent-linux-amd64
-          cd dist && sha256sum wardknox-agent-linux-amd64 > wardknox-agent-linux-amd64.sha256
+          cp crates/sensor-linux-ebpf/target/bpfel-unknown-none/release/sensor-linux-ebpf dist/sensor-linux-ebpf-linux-amd64
+          cd dist
+          sha256sum wardknox-agent-linux-amd64 > wardknox-agent-linux-amd64.sha256
+          sha256sum sensor-linux-ebpf-linux-amd64 > sensor-linux-ebpf-linux-amd64.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: wardknox-agent-linux-amd64
@@ -30,11 +44,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p wardknox-agent
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Install prebuilt bpf-linker
+        run: |
+          sudo apt-get update && sudo apt-get install -y zstd
+          curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-aarch64-unknown-linux-musl.tar.zst" \
+            | sudo tar --zstd -xf - -C /usr/local/bin
+      - name: Build eBPF bytecode
+        working-directory: crates/sensor-linux-ebpf
+        run: cargo +nightly build --release --target bpfel-unknown-none -Z build-std=core
+      - run: cargo build --release -p wardknox-agent --features sensor-linux/ebpf
       - run: |
           mkdir -p dist
           cp target/release/wardknox-agent dist/wardknox-agent-linux-arm64
-          cd dist && sha256sum wardknox-agent-linux-arm64 > wardknox-agent-linux-arm64.sha256
+          cp crates/sensor-linux-ebpf/target/bpfel-unknown-none/release/sensor-linux-ebpf dist/sensor-linux-ebpf-linux-arm64
+          cd dist
+          sha256sum wardknox-agent-linux-arm64 > wardknox-agent-linux-arm64.sha256
+          sha256sum sensor-linux-ebpf-linux-arm64 > sensor-linux-ebpf-linux-arm64.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: wardknox-agent-linux-arm64

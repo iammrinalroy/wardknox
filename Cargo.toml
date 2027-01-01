@@ -5,11 +5,13 @@ members = [
     "crates/rules",
     "crates/responder",
     "crates/sensor-linux",
+    "crates/sensor-linux-ebpf-common",
     "crates/sensor-windows",
     "crates/transport",
     "crates/agent",
     "server",
 ]
+exclude = ["crates/sensor-linux-ebpf"]
 
 # Note: crates/sensor-linux-ebpf is built separately with nightly/bpf-linker
 # when targeting Linux kernel 5.8+ eBPF (see crates/sensor-linux-ebpf/README.md).

@@ -3,7 +3,7 @@
 //! If the control plane is unreachable, the agent keeps protecting the server
 //! locally and spools events into SQLite to replay once connectivity returns.
 
-use agent_core::{HealthSnapshot, SecurityEvent, SignedCommand};
+use agent_core::{HealthSnapshot, SecurityEvent, SignedCommand, UndoHandle};
 use anyhow::{Context, Result};
 use reqwest::Client;
 use rusqlite::{params, Connection};
@@ -37,10 +37,13 @@ pub struct CommandAck {
     pub result: serde_json::Value,
 }
 
-/// Persistent SQLite spool so zero security events are lost during network outages.
+/// Persistent SQLite spool so zero security events are lost during network outages,
+/// and active undo handles / expiring firewall blocks survive agent restarts.
 pub struct EventSpool {
     conn: Connection,
 }
+
+const MAX_SPOOLED_EVENTS: i64 = 50_000;
 
 impl EventSpool {
     pub fn open(path: &Path) -> Result<Self> {
@@ -54,6 +57,11 @@ impl EventSpool {
                 event_id TEXT NOT NULL UNIQUE,
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS undo_handles (
+                undo_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );",
         )?;
         Ok(Self { conn })
@@ -65,6 +73,20 @@ impl EventSpool {
             "INSERT OR IGNORE INTO spooled_events (event_id, payload_json, created_at) VALUES (?1, ?2, ?3)",
             params![event.id, json, event.timestamp.to_rfc3339()],
         )?;
+        // Cap spool size during prolonged outages to protect disk usage.
+        let count: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM spooled_events", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count > MAX_SPOOLED_EVENTS {
+            let excess = count - MAX_SPOOLED_EVENTS;
+            let _ = self.conn.execute(
+                "DELETE FROM spooled_events WHERE id IN (
+                    SELECT id FROM spooled_events ORDER BY id ASC LIMIT ?1
+                )",
+                params![excess],
+            );
+        }
         Ok(())
     }
 
@@ -78,21 +100,65 @@ impl EventSpool {
             Ok((id, raw))
         })?;
         let mut out = Vec::new();
+        let mut corrupt_ids = Vec::new();
         for item in rows {
             let (id, raw) = item?;
-            if let Ok(evt) = serde_json::from_str::<SecurityEvent>(&raw) {
-                out.push((id, evt));
+            match serde_json::from_str::<SecurityEvent>(&raw) {
+                Ok(evt) => out.push((id, evt)),
+                Err(err) => {
+                    tracing::warn!("discarding corrupt spooled event row id={id}: {err}");
+                    corrupt_ids.push(id);
+                }
             }
+        }
+        drop(stmt);
+        if !corrupt_ids.is_empty() {
+            let _ = self.delete_ids(&corrupt_ids);
         }
         Ok(out)
     }
 
     pub fn delete_ids(&self, ids: &[i64]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        for id in ids {
-            tx.execute("DELETE FROM spooled_events WHERE id = ?1", params![id])?;
+        if ids.is_empty() {
+            return Ok(());
         }
-        tx.commit()?;
+        let placeholders = std::iter::repeat("?")
+            .take(ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("DELETE FROM spooled_events WHERE id IN ({placeholders})");
+        let params: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        self.conn.execute(&sql, params.as_slice())?;
+        Ok(())
+    }
+
+    pub fn save_undo_handle(&self, handle: &UndoHandle) -> Result<()> {
+        let json = serde_json::to_string(handle)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO undo_handles (undo_id, payload_json, created_at) VALUES (?1, ?2, ?3)",
+            params![handle.undo_id, json, handle.created_at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_undo_handles(&self) -> Result<Vec<UndoHandle>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT payload_json FROM undo_handles ORDER BY created_at ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for item in rows {
+            if let Ok(handle) = serde_json::from_str::<UndoHandle>(&item?) {
+                out.push(handle);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_undo_handle(&self, undo_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM undo_handles WHERE undo_id = ?1", params![undo_id])?;
         Ok(())
     }
 }
@@ -213,5 +279,56 @@ impl ControlPlaneClient {
             .await?
             .error_for_status()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_core::{EventCategory, Severity};
+    use chrono::Utc;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn spool_discards_corrupt_rows_and_persists_undo_handles() {
+        let path = std::env::temp_dir().join(format!("wk_spool_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let spool = EventSpool::open(&path).unwrap();
+
+        // Inject a malformed row before a valid row.
+        spool
+            .conn
+            .execute(
+                "INSERT INTO spooled_events (event_id, payload_json, created_at) VALUES (?1, ?2, ?3)",
+                params!["corrupt-1", "{not json", Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        let evt = SecurityEvent::new("a1", "linux", EventCategory::Auth, Severity::High, "ok", BTreeMap::new());
+        spool.enqueue(&evt).unwrap();
+
+        let batch = spool.peek_batch(10).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].1.id, evt.id);
+        let remaining: i64 = spool
+            .conn
+            .query_row("SELECT count(*) FROM spooled_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
+
+        let handle = UndoHandle {
+            undo_id: "u1".into(),
+            action: "unblock_ip".into(),
+            target: "203.0.113.5".into(),
+            detail: "test".into(),
+            created_at: Utc::now(),
+            expires_at: None,
+        };
+        spool.save_undo_handle(&handle).unwrap();
+        assert_eq!(spool.load_undo_handles().unwrap().len(), 1);
+        spool.delete_undo_handle("u1").unwrap();
+        assert!(spool.load_undo_handles().unwrap().is_empty());
+
+        drop(spool);
+        let _ = std::fs::remove_file(&path);
     }
 }

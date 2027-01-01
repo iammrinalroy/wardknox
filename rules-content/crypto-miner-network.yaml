@@ -1,0 +1,28 @@
+id: crypto-miner-network
+title: Outbound Connection to Mining Pool Port
+severity: high
+status: alert_only
+response_level: 1
+default_action: block_ip
+mitre_attack:
+  - T1496
+platforms:
+  - linux
+description: Detects outbound TCP connections to common Stratum cryptocurrency mining pool ports via eBPF connect tracepoints or /proc/net scanning.
+detection:
+  category: network
+  match:
+    all:
+      - field: dst_port
+        in:
+          - "3333"
+          - "4444"
+          - "5555"
+          - "7777"
+          - "14433"
+          - "14444"
+          - "45560"
+          - "45700"
+safety:
+  block_ttl_secs: 3600
+remediation: Inspect the originating PID and destination IP, terminate unauthorized miners, and check cron/systemd persistence hooks.

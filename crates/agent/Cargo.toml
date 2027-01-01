@@ -12,6 +12,7 @@ transport = { path = "../transport" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+notify.workspace = true
 serde_json.workspace = true
 sysinfo.workspace = true
 tokio.workspace = true

@@ -130,9 +130,21 @@ export interface Contact {
   consent_granted_at?: string;
 }
 
+export type RuleConditionOp =
+  | "equals"
+  | "contains"
+  | "starts_with"
+  | "ends_with"
+  | "regex"
+  | "in"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte";
+
 export interface RuleCondition {
   field: string;
-  op: "equals" | "contains" | "in";
+  op: RuleConditionOp;
   value: string;
 }
 

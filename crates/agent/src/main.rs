@@ -12,6 +12,7 @@ use agent_core::{
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use responder::Responder;
 use rules::RuleEngine;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,6 +24,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use tokio::sync::{mpsc, watch};
 use transport::{CommandAck, ControlPlaneClient, EnrollRequest, EventSpool};
 
 #[derive(Parser)]
@@ -422,21 +424,96 @@ fn tail_configured_logs(
 }
 
 async fn flush_spool_once(client: &ControlPlaneClient, agent_id: &str, spool: &EventSpool) {
-    if let Ok(batch) = spool.peek_batch(50) {
-        if !batch.is_empty() {
-            let ids: Vec<i64> = batch.iter().map(|(id, _)| *id).collect();
-            let events: Vec<SecurityEvent> = batch.into_iter().map(|(_, e)| e).collect();
-            if client.send_events(agent_id, &events).await.is_ok() {
-                let _ = spool.delete_ids(&ids);
+    // Drain up to 10 batches (500 events) per flush so outages catch up quickly.
+    for _ in 0..10 {
+        let Ok(batch) = spool.peek_batch(50) else {
+            break;
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        let ids: Vec<i64> = batch.iter().map(|(id, _)| *id).collect();
+        let events: Vec<SecurityEvent> = batch.into_iter().map(|(_, e)| e).collect();
+        if client.send_events(agent_id, &events).await.is_ok() {
+            let _ = spool.delete_ids(&ids);
+            if batch_len < 50 {
+                break;
             }
+        } else {
+            break;
         }
     }
+}
+
+fn start_fim_watcher(
+    agent_id: String,
+    watch_paths: &[PathBuf],
+    tx: mpsc::Sender<SecurityEvent>,
+) -> Option<RecommendedWatcher> {
+    let existing: Vec<PathBuf> = watch_paths.iter().filter(|p| p.exists()).cloned().collect();
+    if existing.is_empty() {
+        return None;
+    }
+    let platform = std::env::consts::OS.to_string();
+    let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        let change = match ev.kind {
+            EventKind::Create(_) => "created",
+            EventKind::Modify(_) => "modified",
+            EventKind::Remove(_) => "removed",
+            _ => return,
+        };
+        for path in ev.paths {
+            let path_str = path.to_string_lossy().to_string();
+            let mut fields = BTreeMap::new();
+            fields.insert("path".into(), path_str.clone());
+            fields.insert("change".into(), change.into());
+            fields.insert("source".into(), "fim_notify".into());
+            let evt = SecurityEvent::new(
+                &agent_id,
+                &platform,
+                EventCategory::Fim,
+                Severity::Info,
+                format!("FIM {change}: {path_str}"),
+                fields,
+            );
+            let _ = tx.try_send(evt);
+        }
+    }) {
+        Ok(w) => w,
+        Err(err) => {
+            tracing::warn!("failed to start FIM watcher: {err}");
+            return None;
+        }
+    };
+
+    let mut watched_count = 0usize;
+    for path in &existing {
+        if watcher.watch(path, RecursiveMode::Recursive).is_ok() {
+            watched_count += 1;
+        } else {
+            tracing::debug!("FIM could not watch {:?}", path);
+        }
+    }
+    if watched_count == 0 {
+        return None;
+    }
+    tracing::info!("FIM watcher active on {watched_count} path(s)");
+    Some(watcher)
 }
 
 async fn run_daemon(cfg: AgentConfig) -> Result<()> {
     let mut engine = RuleEngine::load_from_dir(&cfg.rules_dir)?;
     let mut responder = Responder::new(platform_adapter(), cfg.response_mode, cfg.safety.clone());
     let spool = EventSpool::open(&cfg.spool_db_path)?;
+    // Rehydrate persisted undo handles so TTL expiries & reversible quarantines survive restarts.
+    if let Ok(saved_handles) = spool.load_undo_handles() {
+        if !saved_handles.is_empty() {
+            tracing::info!("restored {} persisted undo handle(s) from spool DB", saved_handles.len());
+            responder.restore_undo_handles(saved_handles);
+        }
+    }
     let client = ControlPlaneClient::new(&cfg.control_plane_url, cfg.enrollment_token.clone())?;
     let mut sys = System::new_all();
     let mut anomaly_mon = ResourceAnomalyMonitor::new();
@@ -445,12 +522,45 @@ async fn run_daemon(cfg: AgentConfig) -> Result<()> {
     #[cfg(target_os = "windows")]
     let mut seen_win_records: HashSet<String> = HashSet::new();
 
+    // Start cross-platform FIM watcher for configured `watch_paths`.
+    let (fim_tx, mut fim_rx) = mpsc::channel::<SecurityEvent>(1024);
+    let _fim_watcher = start_fim_watcher(cfg.agent_id.clone(), &cfg.watch_paths, fim_tx);
+    let fim_active = _fim_watcher.is_some();
+
+    // Mirror local KILL_SWITCH file state into the kernel eBPF KILL_SWITCH map.
+    let (ks_tx, ks_rx) = watch::channel(responder.kill_switch_active());
+
+    // Start optional Aya eBPF tracepoint sensor on Linux (falls back cleanly to polling).
+    let (ebpf_tx, mut ebpf_rx) = mpsc::channel::<SecurityEvent>(4096);
+    #[cfg(not(target_os = "windows"))]
+    let _ebpf_handle = match sensor_linux::ebpf_sensor::start_ebpf_sensor(
+        cfg.agent_id.clone(),
+        ebpf_tx,
+        ks_rx,
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            tracing::warn!("eBPF sensor unavailable ({err}); falling back to polling sensors");
+            None
+        }
+    };
+    #[cfg(target_os = "windows")]
+    let _ebpf_handle: Option<()> = {
+        drop(ebpf_tx);
+        drop(ks_rx);
+        None
+    };
+    let ebpf_active = _ebpf_handle.is_some();
+    let mut last_urgent_flush: Option<std::time::Instant> = None;
+
     tracing::info!(
-        "wardknox-agent started (os={}, agent_id={}, rules={}, mode={:?})",
+        "wardknox-agent started (os={}, agent_id={}, rules={}, mode={:?}, fim={}, ebpf={})",
         std::env::consts::OS,
         cfg.agent_id,
         engine.rule_count(),
-        cfg.response_mode
+        cfg.response_mode,
+        fim_active,
+        ebpf_active,
     );
 
     let mut health_tick = tokio::time::interval(Duration::from_secs(cfg.health_interval_secs.max(5)));
@@ -462,7 +572,44 @@ async fn run_daemon(cfg: AgentConfig) -> Result<()> {
 
     loop {
         tokio::select! {
+            maybe_ebpf = ebpf_rx.recv(), if ebpf_active => {
+                if let Some(evt) = maybe_ebpf {
+                    let matches = engine.evaluate(&evt);
+                    let high_direct = matches!(evt.severity, Severity::High | Severity::Critical);
+                    if !matches.is_empty() || high_direct {
+                        let _ = spool.enqueue(&sanitize_event_for_egress(evt));
+                        enqueue_rule_matches(&spool, &cfg.agent_id, matches);
+                        let should_flush = last_urgent_flush
+                            .map(|t| t.elapsed() >= Duration::from_secs(2))
+                            .unwrap_or(true);
+                        if should_flush {
+                            last_urgent_flush = Some(std::time::Instant::now());
+                            flush_spool_once(&client, &cfg.agent_id, &spool).await;
+                        }
+                    }
+                }
+            }
+            maybe_fim = fim_rx.recv(), if fim_active => {
+                if let Some(evt) = maybe_fim {
+                    let matches = engine.evaluate(&evt);
+                    if !matches.is_empty() {
+                        let _ = spool.enqueue(&sanitize_event_for_egress(evt));
+                        enqueue_rule_matches(&spool, &cfg.agent_id, matches);
+                        let should_flush = last_urgent_flush
+                            .map(|t| t.elapsed() >= Duration::from_secs(2))
+                            .unwrap_or(true);
+                        if should_flush {
+                            last_urgent_flush = Some(std::time::Instant::now());
+                            flush_spool_once(&client, &cfg.agent_id, &spool).await;
+                        }
+                    }
+                }
+            }
             _ = process_tick.tick() => {
+                let _ = ks_tx.send_if_modified(|v| {
+                    let cur = responder.kill_switch_active();
+                    if *v != cur { *v = cur; true } else { false }
+                });
                 sys.refresh_memory();
                 sys.refresh_cpu_usage();
                 // remove_dead_processes = true so exited processes (e.g. finished builds)
@@ -559,8 +706,12 @@ async fn run_daemon(cfg: AgentConfig) -> Result<()> {
                 }
             }
             _ = health_tick.tick() => {
+                let ks_now = responder.kill_switch_active();
+                let _ = ks_tx.send_if_modified(|v| {
+                    if *v != ks_now { *v = ks_now; true } else { false }
+                });
                 let health = platform_health(&mut sys);
-                match client.heartbeat(&cfg.agent_id, &health, responder.kill_switch_active()).await {
+                match client.heartbeat(&cfg.agent_id, &health, ks_now).await {
                     Ok(Some(remote_ver)) if current_rules_version.as_deref() != Some(remote_ver.as_str()) => {
                         match client.fetch_rules(&cfg.agent_id).await {
                             Ok((ver, raw_rules)) => {
@@ -604,7 +755,10 @@ async fn run_daemon(cfg: AgentConfig) -> Result<()> {
                     }
                 }
                 // Automatically expire temporary firewall IP blocks (enforces TTL on Windows & Linux).
-                for expired in responder.expire_due_blocks(Utc::now()) {
+                for (undo_id, expired) in responder.expire_due_blocks_with_ids(Utc::now()) {
+                    if expired.status == "executed" {
+                        let _ = spool.delete_undo_handle(&undo_id);
+                    }
                     tracing::info!("auto-expired block: {} ({})", expired.detail, expired.status);
                 }
                 // Flush spooled events if control plane is reachable.
@@ -633,6 +787,10 @@ async fn run_daemon(cfg: AgentConfig) -> Result<()> {
                 }
             }
             _ = cmd_tick.tick() => {
+                let ks_now = responder.kill_switch_active();
+                let _ = ks_tx.send_if_modified(|v| {
+                    if *v != ks_now { *v = ks_now; true } else { false }
+                });
                 let Ok(commands) = client.fetch_commands(&cfg.agent_id).await else {
                     continue;
                 };
@@ -655,6 +813,14 @@ async fn run_daemon(cfg: AgentConfig) -> Result<()> {
                         },
                         SignedCommandType::Response(ref action) => {
                             let outcome = responder.execute(action, cmd.human_approved);
+                            if let Some(ref handle) = outcome.undo {
+                                let _ = spool.save_undo_handle(handle);
+                            }
+                            if let agent_core::ResponseAction::Undo { undo_id } = action {
+                                if outcome.status == "executed" {
+                                    let _ = spool.delete_undo_handle(undo_id);
+                                }
+                            }
                             (outcome.status.clone(), serde_json::to_value(outcome).unwrap_or_default())
                         }
                     };

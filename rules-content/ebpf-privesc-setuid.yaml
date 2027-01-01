@@ -1,0 +1,24 @@
+id: ebpf-privesc-setuid
+title: Privilege Escalation Attempt via setuid(0)
+severity: high
+status: alert_only
+response_level: 0
+default_action: observe
+mitre_attack:
+  - T1548
+  - T1068
+platforms:
+  - linux
+description: Detects non-root processes invoking setuid(0) via real-time eBPF tracepoints. Legitimate setuid binaries (e.g. sudo, passwd) can trigger this—baseline before enforcing.
+detection:
+  category: auth
+  match:
+    all:
+      - field: source
+        equals: "ebpf"
+      - field: target_uid
+        equals: "0"
+      - field: current_uid
+        equals: "0"
+        not: true
+remediation: Inspect the process executable path, parent process chain, and recent auth logs to confirm whether the elevation was authorized.

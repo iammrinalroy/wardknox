@@ -34,6 +34,14 @@ fi
 
 cp -r ./rules-content/*.yaml "$DATA_DIR/rules/" 2>/dev/null || true
 
+# Install compiled eBPF bytecode when present (agent falls back cleanly to polling if absent).
+if [[ -f "./crates/sensor-linux-ebpf/target/bpfel-unknown-none/release/sensor-linux-ebpf" ]]; then
+  install -D -m 0644 "./crates/sensor-linux-ebpf/target/bpfel-unknown-none/release/sensor-linux-ebpf" \
+    /usr/lib/wardknox/sensor-linux-ebpf
+elif [[ -f "./sensor-linux-ebpf" ]]; then
+  install -D -m 0644 "./sensor-linux-ebpf" /usr/lib/wardknox/sensor-linux-ebpf
+fi
+
 "$BIN_PATH" --config "$CONFIG_DIR/wardknox-agent.toml" enroll \
   --server "$SERVER_URL" \
   --token "$ENROLL_TOKEN"
@@ -51,8 +59,13 @@ Type=simple
 ExecStart=$BIN_PATH --config $CONFIG_DIR/wardknox-agent.toml run
 Restart=always
 RestartSec=5
-NoNewPrivileges=no
+NoNewPrivileges=true
 PrivateTmp=true
+ProtectHome=read-only
+MemoryMax=128M
+CPUQuota=10%
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_ADMIN CAP_KILL CAP_DAC_OVERRIDE CAP_READ_SEARCH CAP_CHOWN CAP_FOWNER
+AmbientCapabilities=CAP_BPF CAP_PERFMON
 
 [Install]
 WantedBy=multi-user.target

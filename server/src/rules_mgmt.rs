@@ -23,8 +23,28 @@ const VALID_ACTIONS: &[&str] = &[
     "disable_user",
     "stop_service",
 ];
-const VALID_CATEGORIES: &[&str] = &["auth", "process", "network", "file", "posture", "rule_match"];
-const VALID_OPS: &[&str] = &["equals", "contains", "in"];
+const VALID_CATEGORIES: &[&str] = &[
+    "auth",
+    "process",
+    "network",
+    "fim",
+    "log",
+    "file",
+    "posture",
+    "rule_match",
+];
+const VALID_OPS: &[&str] = &[
+    "equals",
+    "contains",
+    "starts_with",
+    "ends_with",
+    "regex",
+    "in",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleCondition {
@@ -152,7 +172,9 @@ pub fn normalize_and_validate(mut input: RuleUpsertInput) -> anyhow::Result<Rule
             anyhow::bail!("each detection condition requires both field and value");
         }
         if !VALID_OPS.contains(&op.as_str()) {
-            anyhow::bail!("invalid condition operator '{op}' (use equals, contains, or in)");
+            anyhow::bail!(
+                "invalid condition operator '{op}' (use equals, contains, starts_with, ends_with, regex, in, gt, gte, lt, or lte)"
+            );
         }
         clean_conds.push(RuleCondition { field, op, value });
     }
@@ -193,13 +215,20 @@ pub fn generate_rule_yaml(rule: &RuleUpsertInput) -> anyhow::Result<String> {
         let mut m = serde_yaml::Mapping::new();
         m.insert("field".into(), serde_yaml::Value::String(c.field.clone()));
         match c.op.as_str() {
-            "equals" => {
-                m.insert("equals".into(), serde_yaml::Value::String(c.value.clone()));
-            }
-            "contains" => {
+            "equals" | "contains" | "starts_with" | "ends_with" | "regex" => {
                 m.insert(
-                    "contains".into(),
+                    serde_yaml::Value::String(c.op.clone()),
                     serde_yaml::Value::String(c.value.clone()),
+                );
+            }
+            "gt" | "gte" | "lt" | "lte" => {
+                let num = c
+                    .value
+                    .parse::<f64>()
+                    .map_err(|_| anyhow::anyhow!("operator '{}' requires a numeric value", c.op))?;
+                m.insert(
+                    serde_yaml::Value::String(c.op.clone()),
+                    serde_yaml::to_value(num)?,
                 );
             }
             "in" => {
@@ -404,6 +433,24 @@ fn parse_yaml_to_rule(yaml_text: &str) -> Option<RuleUpsertInput> {
                     op: "contains".into(),
                     value: ct.into(),
                 });
+            } else if let Some(sw) = cm.get("starts_with").and_then(|v| v.as_str()) {
+                conditions.push(RuleCondition {
+                    field: field.into(),
+                    op: "starts_with".into(),
+                    value: sw.into(),
+                });
+            } else if let Some(ew) = cm.get("ends_with").and_then(|v| v.as_str()) {
+                conditions.push(RuleCondition {
+                    field: field.into(),
+                    op: "ends_with".into(),
+                    value: ew.into(),
+                });
+            } else if let Some(rx) = cm.get("regex").and_then(|v| v.as_str()) {
+                conditions.push(RuleCondition {
+                    field: field.into(),
+                    op: "regex".into(),
+                    value: rx.into(),
+                });
             } else if let Some(arr) = cm.get("in").and_then(|v| v.as_sequence()) {
                 let joined = arr
                     .iter()
@@ -415,6 +462,17 @@ fn parse_yaml_to_rule(yaml_text: &str) -> Option<RuleUpsertInput> {
                     op: "in".into(),
                     value: joined,
                 });
+            } else {
+                for num_op in ["gt", "gte", "lt", "lte"] {
+                    if let Some(n) = cm.get(num_op).and_then(|v| v.as_f64()) {
+                        conditions.push(RuleCondition {
+                            field: field.into(),
+                            op: num_op.into(),
+                            value: n.to_string(),
+                        });
+                        break;
+                    }
+                }
             }
         }
     }
@@ -481,8 +539,30 @@ pub async fn ensure_schema_and_seed(pool: &PgPool) -> anyhow::Result<()> {
         sqlx::query(stmt).execute(pool).await?;
     }
 
-    let dir = rules_dir();
-    if let Ok(entries) = fs::read_dir(&dir) {
+    let primary_dir = rules_dir();
+    let fallback_dir = PathBuf::from("rules-content");
+    let seed_dir = {
+        let primary_has_yaml = fs::read_dir(&primary_dir)
+            .map(|it| {
+                it.flatten()
+                    .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("yaml"))
+            })
+            .unwrap_or(false);
+        if primary_has_yaml {
+            primary_dir.clone()
+        } else if fallback_dir != primary_dir && fallback_dir.exists() {
+            tracing::warn!(
+                "WARDKNOX_RULES_DIR ({:?}) is missing or empty; seeding built-in rules from {:?}",
+                primary_dir,
+                fallback_dir
+            );
+            fallback_dir
+        } else {
+            primary_dir.clone()
+        }
+    };
+
+    if let Ok(entries) = fs::read_dir(&seed_dir) {
         let mut seeded = 0usize;
         for entry in entries.flatten() {
             let p = entry.path();
@@ -493,6 +573,7 @@ pub async fn ensure_schema_and_seed(pool: &PgPool) -> anyhow::Result<()> {
                 continue;
             };
             let Some(rule) = parse_yaml_to_rule(&raw_yaml) else {
+                tracing::warn!("skipped unparseable built-in rule {:?}", p);
                 continue;
             };
             let res = sqlx::query(
@@ -521,15 +602,21 @@ pub async fn ensure_schema_and_seed(pool: &PgPool) -> anyhow::Result<()> {
             .bind(&raw_yaml)
             .execute(pool)
             .await;
-            if let Ok(done) = res {
-                if done.rows_affected() > 0 {
+            match res {
+                Ok(done) if done.rows_affected() > 0 => {
                     seeded += 1;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!("failed to seed rule '{}': {err}", rule.rule_id);
                 }
             }
         }
         if seeded > 0 {
-            tracing::info!("Seeded {seeded} built-in detection rules into rules_state");
+            tracing::info!("Seeded {seeded} built-in detection rules into rules_state from {:?}", seed_dir);
         }
+    } else {
+        tracing::warn!("Could not read rules directory {:?} for built-in seeding", seed_dir);
     }
     Ok(())
 }

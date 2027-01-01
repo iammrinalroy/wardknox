@@ -1,6 +1,7 @@
 use agent_core::{EventCategory, SecurityEvent, Severity};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -66,8 +67,24 @@ pub struct Condition {
     pub equals: Option<String>,
     #[serde(default)]
     pub contains: Option<String>,
+    #[serde(default)]
+    pub starts_with: Option<String>,
+    #[serde(default)]
+    pub ends_with: Option<String>,
+    #[serde(default)]
+    pub regex: Option<String>,
     #[serde(default, rename = "in")]
     pub one_of: Option<Vec<String>>,
+    #[serde(default)]
+    pub gt: Option<f64>,
+    #[serde(default)]
+    pub gte: Option<f64>,
+    #[serde(default)]
+    pub lt: Option<f64>,
+    #[serde(default)]
+    pub lte: Option<f64>,
+    #[serde(default)]
+    pub not: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,14 +113,18 @@ pub struct RuleMatch {
 /// Runs locally on every server in microseconds—never calls an LLM.
 pub struct RuleEngine {
     rules: Vec<Rule>,
+    /// Precompiled regex cache keyed by pattern string.
+    regex_cache: HashMap<String, Regex>,
     /// Map of (rule_id, group_value) -> timestamps of recent matching events.
     rate_windows: HashMap<(String, String), VecDeque<DateTime<Utc>>>,
 }
 
 impl RuleEngine {
     pub fn new(rules: Vec<Rule>) -> Self {
+        let regex_cache = compile_rule_regexes(&rules);
         Self {
             rules,
+            regex_cache,
             rate_windows: HashMap::new(),
         }
     }
@@ -145,6 +166,7 @@ impl RuleEngine {
             rules.iter().map(|r| r.id.as_str()).collect();
         self.rate_windows
             .retain(|(rule_id, _), _| active_ids.contains(rule_id.as_str()));
+        self.regex_cache = compile_rule_regexes(&rules);
         self.rules = rules;
     }
 
@@ -169,7 +191,7 @@ impl RuleEngine {
             if rule.detection.category != event.category {
                 continue;
             }
-            if !matches_group(&rule.detection.matcher, event) {
+            if !matches_group(&rule.detection.matcher, event, &self.regex_cache) {
                 continue;
             }
 
@@ -217,39 +239,150 @@ impl RuleEngine {
     }
 }
 
-fn matches_group(group: &MatchGroup, event: &SecurityEvent) -> bool {
-    let all_ok = group.all.is_empty() || group.all.iter().all(|c| matches_condition(c, event));
-    let any_ok = group.any.is_empty() || group.any.iter().any(|c| matches_condition(c, event));
+fn compile_rule_regexes(rules: &[Rule]) -> HashMap<String, Regex> {
+    let mut cache = HashMap::new();
+    for rule in rules {
+        for cond in rule
+            .detection
+            .matcher
+            .all
+            .iter()
+            .chain(rule.detection.matcher.any.iter())
+        {
+            if let Some(pat) = &cond.regex {
+                if !cache.contains_key(pat) {
+                    match Regex::new(pat) {
+                        Ok(re) => {
+                            cache.insert(pat.clone(), re);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "rule '{}' has invalid regex '{pat}': {err}",
+                                rule.id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cache
+}
+
+fn matches_group(
+    group: &MatchGroup,
+    event: &SecurityEvent,
+    regex_cache: &HashMap<String, Regex>,
+) -> bool {
+    let all_ok = group.all.is_empty()
+        || group
+            .all
+            .iter()
+            .all(|c| matches_condition(c, event, regex_cache));
+    let any_ok = group.any.is_empty()
+        || group
+            .any
+            .iter()
+            .any(|c| matches_condition(c, event, regex_cache));
     all_ok && any_ok
 }
 
-fn matches_condition(cond: &Condition, event: &SecurityEvent) -> bool {
+fn matches_condition(
+    cond: &Condition,
+    event: &SecurityEvent,
+    regex_cache: &HashMap<String, Regex>,
+) -> bool {
     let val = if cond.field == "summary" {
         Some(event.summary.as_str())
     } else {
         event.field(&cond.field)
     };
-    let Some(actual) = val else {
-        return false;
-    };
-    let actual_lc = actual.to_ascii_lowercase();
+    let matched = match val {
+        None => false,
+        Some(actual) => {
+            let actual_lc = actual.to_ascii_lowercase();
+            let mut ok = true;
 
-    if let Some(eq) = &cond.equals {
-        if !actual.eq_ignore_ascii_case(eq) {
-            return false;
+            if let Some(eq) = &cond.equals {
+                if !actual.eq_ignore_ascii_case(eq) {
+                    ok = false;
+                }
+            }
+            if ok {
+                if let Some(sub) = &cond.contains {
+                    if !actual_lc.contains(&sub.to_ascii_lowercase()) {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                if let Some(prefix) = &cond.starts_with {
+                    if !actual_lc.starts_with(&prefix.to_ascii_lowercase()) {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                if let Some(suffix) = &cond.ends_with {
+                    if !actual_lc.ends_with(&suffix.to_ascii_lowercase()) {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                if let Some(pat) = &cond.regex {
+                    match regex_cache.get(pat) {
+                        Some(re) => {
+                            if !re.is_match(actual) {
+                                ok = false;
+                            }
+                        }
+                        None => ok = false,
+                    }
+                }
+            }
+            if ok {
+                if let Some(list) = &cond.one_of {
+                    if !list.iter().any(|item| item.eq_ignore_ascii_case(actual)) {
+                        ok = false;
+                    }
+                }
+            }
+            if ok && (cond.gt.is_some() || cond.gte.is_some() || cond.lt.is_some() || cond.lte.is_some()) {
+                match actual.trim().parse::<f64>() {
+                    Ok(num) => {
+                        if let Some(gt) = cond.gt {
+                            if !(num > gt) {
+                                ok = false;
+                            }
+                        }
+                        if let Some(gte) = cond.gte {
+                            if !(num >= gte) {
+                                ok = false;
+                            }
+                        }
+                        if let Some(lt) = cond.lt {
+                            if !(num < lt) {
+                                ok = false;
+                            }
+                        }
+                        if let Some(lte) = cond.lte {
+                            if !(num <= lte) {
+                                ok = false;
+                            }
+                        }
+                    }
+                    Err(_) => ok = false,
+                }
+            }
+            ok
         }
+    };
+    if cond.not {
+        !matched
+    } else {
+        matched
     }
-    if let Some(sub) = &cond.contains {
-        if !actual_lc.contains(&sub.to_ascii_lowercase()) {
-            return false;
-        }
-    }
-    if let Some(list) = &cond.one_of {
-        if !list.iter().any(|item| item.eq_ignore_ascii_case(actual)) {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]
@@ -329,5 +462,99 @@ detection:
                 assert_eq!(res[0].group_key.as_deref(), Some("203.0.113.7"));
             }
         }
+    }
+
+    #[test]
+    fn supports_regex_affixes_numeric_and_negation() {
+        let yaml = r#"
+id: high-cpu-tmp-exec
+title: Suspicious high-CPU binary from /tmp
+severity: high
+status: alert_only
+response_level: 0
+default_action: observe
+platforms: [linux]
+detection:
+  category: process
+  match:
+    all:
+      - field: exe_path
+        starts_with: "/tmp/"
+      - field: exe_path
+        ends_with: ".sh"
+        not: true
+      - field: cmdline
+        regex: "(?i)(stratum|xmrig|--pool)"
+      - field: cpu_percent
+        gte: 80
+"#;
+        let rule: Rule = serde_yaml::from_str(yaml).unwrap();
+        let mut engine = RuleEngine::new(vec![rule]);
+
+        let mut hit = BTreeMap::new();
+        hit.insert("exe_path".into(), "/tmp/.hidden/worker".into());
+        hit.insert("cmdline".into(), "./worker --pool example.com:3333".into());
+        hit.insert("cpu_percent".into(), "92.5".into());
+        assert_eq!(
+            engine
+                .evaluate(&SecurityEvent::new("a1", "linux", EventCategory::Process, Severity::Info, "run", hit))
+                .len(),
+            1
+        );
+
+        let mut miss = BTreeMap::new();
+        miss.insert("exe_path".into(), "/tmp/build.sh".into());
+        miss.insert("cmdline".into(), "./build.sh --pool test".into());
+        miss.insert("cpu_percent".into(), "95.0".into());
+        assert!(engine
+            .evaluate(&SecurityEvent::new("a1", "linux", EventCategory::Process, Severity::Info, "run", miss))
+            .is_empty());
+    }
+
+    #[test]
+    fn loads_all_builtin_rules_and_matches_ebpf_events() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules-content");
+        let mut engine = RuleEngine::load_from_dir(&dir).unwrap();
+        assert!(engine.rule_count() >= 10);
+
+        let mut privesc = BTreeMap::new();
+        privesc.insert("source".into(), "ebpf".into());
+        privesc.insert("current_uid".into(), "1000".into());
+        privesc.insert("target_uid".into(), "0".into());
+        let matches = engine.evaluate(&SecurityEvent::new(
+            "a1",
+            "linux",
+            EventCategory::Auth,
+            Severity::High,
+            "setuid",
+            privesc,
+        ));
+        assert!(matches.iter().any(|m| m.rule_id == "ebpf-privesc-setuid"));
+
+        let mut pool = BTreeMap::new();
+        pool.insert("dst_port".into(), "3333".into());
+        pool.insert("dst_ip".into(), "203.0.113.9".into());
+        let net_matches = engine.evaluate(&SecurityEvent::new(
+            "a1",
+            "linux",
+            EventCategory::Network,
+            Severity::High,
+            "pool",
+            pool,
+        ));
+        assert!(net_matches.iter().any(|m| m.rule_id == "crypto-miner-network"));
+
+        let mut normal_net = BTreeMap::new();
+        normal_net.insert("dst_port".into(), "443".into());
+        assert!(engine
+            .evaluate(&SecurityEvent::new(
+                "a1",
+                "linux",
+                EventCategory::Network,
+                Severity::Info,
+                "https",
+                normal_net,
+            ))
+            .is_empty());
     }
 }
