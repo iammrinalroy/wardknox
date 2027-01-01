@@ -1,7 +1,8 @@
 # sensor-linux-ebpf (Aya eBPF Programs, Kernel 5.8+)
 
 Pure-Rust **Aya** eBPF programs streaming real-time kernel telemetry into a single
-256 KiB `RingBuf` (`EVENTS`), with a kernel-side `KILL_SWITCH` array map (`0` = active, `1` = paused):
+256 KiB `RingBuf` (`EVENTS`), with a kernel-side `KILL_SWITCH` array map (`0` = enforce, `1` = paused)
+that gates **only** inline BPF LSM enforcement—tracepoint detection always continues:
 
 - `tracepoint/syscalls/sys_enter_execve` — real-time process executions & bounded `argv` preview (catches short-lived processes missed by polling)
 - `tracepoint/syscalls/sys_enter_connect` — outbound IPv4/IPv6 connects (loopback filtered inside eBPF)

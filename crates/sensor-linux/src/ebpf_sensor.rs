@@ -5,7 +5,8 @@
 //!   `sys_enter_setuid`, reads the shared `RingBuf` asynchronously via `tokio::io::unix::AsyncFd`,
 //!   and emits redacted `SecurityEvent`s onto a bounded `mpsc` channel.
 //! - Mirrors the local `KILL_SWITCH` file state into the kernel `KILL_SWITCH` array map via a
-//!   `tokio::sync::watch::Receiver<bool>` so enabling the kill switch pauses kernel collection too.
+//!   `tokio::sync::watch::Receiver<bool>` so enabling the kill switch pauses optional BPF LSM
+//!   enforcement without stopping tracepoint detection/observability.
 //! - On non-eBPF builds, older kernels (<5.8), or hosts without `CAP_BPF`, `start_ebpf_sensor`
 //!   returns `Ok(None)` so `wardknox-agent` transparently falls back to `sysinfo` + `/proc/net/tcp`.
 
@@ -64,29 +65,47 @@ fn join_arg_slots(buf: &[u8]) -> String {
 pub fn ebpf_event_to_security_event(agent_id: &str, raw: &EbpfEvent) -> Option<SecurityEvent> {
     if raw.kind == EbpfEventKind::Exec as u32 {
         let ev: ExecEvent = unsafe { raw.payload.exec };
-        let comm = c_bytes_to_str(&ev.comm).to_string();
-        let filename = c_bytes_to_str(&ev.filename).to_string();
+        let caller_comm = c_bytes_to_str(&ev.comm).trim().to_string();
+        let filename = c_bytes_to_str(&ev.filename).trim().to_string();
         let args = join_arg_slots(&ev.args);
-        let proc_name = if !comm.is_empty() {
-            comm
+
+        // `sys_enter_execve` fires BEFORE the kernel replaces the process image, so `ev.comm`
+        // holds the pre-exec caller/parent name (e.g. `nginx`), NOT the executed binary (`sh`).
+        // Always derive `process_name` from `filename`'s basename first, falling back to `argv[0]`
+        // basename, and only using `ev.comm` when neither path is available.
+        fn basename(p: &str) -> &str {
+            p.rsplit('/').next().unwrap_or(p).trim()
+        }
+        let proc_name = if !filename.is_empty() {
+            basename(&filename).to_string()
+        } else if let Some(argv0) = args.split_whitespace().next() {
+            basename(argv0).to_string()
+        } else if !caller_comm.is_empty() {
+            caller_comm.clone()
         } else {
-            filename
-                .rsplit('/')
-                .next()
-                .unwrap_or("unknown")
-                .to_string()
+            "unknown".to_string()
         };
-        let (ppid, parent_name) = if ev.ppid != 0 {
+
+        let (ppid, mut parent_name) = if ev.ppid != 0 {
             (ev.ppid, String::new())
         } else {
             lookup_parent_info(ev.tgid)
         };
+        if parent_name.is_empty() && !caller_comm.is_empty() && caller_comm != proc_name {
+            // Preserve the pre-exec caller name when `/proc` parent lookup is unavailable
+            // (e.g., short-lived fork+exec where the parent exited before userspace read /proc).
+            parent_name = caller_comm.clone();
+        }
+
         let mut fields = BTreeMap::new();
         fields.insert("pid".into(), ev.tgid.to_string());
         fields.insert("tid".into(), ev.pid.to_string());
         fields.insert("ppid".into(), ppid.to_string());
         if !parent_name.is_empty() {
             fields.insert("parent_name".into(), parent_name);
+        }
+        if !caller_comm.is_empty() {
+            fields.insert("caller_comm".into(), caller_comm);
         }
         fields.insert("uid".into(), ev.uid.to_string());
         fields.insert("process_name".into(), proc_name.clone());
@@ -276,7 +295,7 @@ pub fn start_ebpf_sensor(
     });
 
     tracing::info!(
-        "Aya eBPF sensor attached (execve, connect, setuid, kill_switch sync) from {:?}",
+        "Aya eBPF telemetry attached (execve, connect, setuid; kill_switch applies to LSM enforcement only) from {:?}",
         obj_path
     );
     Ok(Some(EbpfSensorHandle { _task: task }))
@@ -303,6 +322,37 @@ mod tests {
         args[64..67].copy_from_slice(b"-fs");
         args[128..145].copy_from_slice(b"http://bad.test/x");
         assert_eq!(join_arg_slots(&args), "curl -fs http://bad.test/x");
+    }
+
+    #[test]
+    fn uses_filename_basename_not_pre_exec_caller_comm() {
+        // Simulates `nginx` calling execve("/bin/sh", ...) where `sys_enter_execve` still has comm="nginx".
+        let mut comm = [0u8; COMM_LEN];
+        comm[..5].copy_from_slice(b"nginx");
+        let mut filename = [0u8; PATH_LEN];
+        filename[..7].copy_from_slice(b"/bin/sh");
+        let mut args = [0u8; ARGS_LEN];
+        args[0..2].copy_from_slice(b"sh");
+        args[64..66].copy_from_slice(b"-c");
+        args[128..130].copy_from_slice(b"id");
+
+        let exec_ev = EbpfEvent::from_exec(ExecEvent {
+            pid: 500,
+            tgid: 500,
+            ppid: 123,
+            uid: 33,
+            gid: 33,
+            _pad: 0,
+            ts_ns: 42,
+            comm,
+            filename,
+            args,
+        });
+        let mapped = ebpf_event_to_security_event("agent-1", &exec_ev).unwrap();
+        assert_eq!(mapped.field("process_name"), Some("sh"));
+        assert_eq!(mapped.field("parent_name"), Some("nginx"));
+        assert_eq!(mapped.field("caller_comm"), Some("nginx"));
+        assert_eq!(mapped.field("cmdline"), Some("sh -c id"));
     }
 
     #[test]

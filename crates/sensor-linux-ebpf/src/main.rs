@@ -36,10 +36,12 @@ static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 #[map]
 static SCRATCH_EXEC: PerCpuArray<ExecEvent> = PerCpuArray::with_max_entries(1, 0);
 
-/// Local kill-switch flag controlled by userspace (`0` = active, `1` = paused).
+/// Local kill-switch flag controlled by userspace (`0` = enforce, `1` = paused).
+/// Applies ONLY to inline BPF LSM enforcement hooks — never stops observability/detection tracepoints.
 #[map]
 static KILL_SWITCH: Array<u32> = Array::with_max_entries(1, 0);
 
+#[cfg_attr(not(feature = "lsm"), allow(dead_code))]
 #[inline(always)]
 fn kill_switch_active() -> bool {
     matches!(KILL_SWITCH.get(0), Some(1))
@@ -68,9 +70,7 @@ struct SockAddrIn6 {
 /// offset 24: const char *const *argv
 #[tracepoint(category = "syscalls", name = "sys_enter_execve")]
 pub fn wardknox_execve(ctx: TracePointContext) -> u32 {
-    if kill_switch_active() {
-        return 0;
-    }
+    // Always observe — KILL_SWITCH only pauses enforcement, never detection.
     match try_execve(&ctx) {
         Ok(ret) => ret,
         Err(_) => 0,
@@ -154,9 +154,7 @@ fn try_execve(ctx: &TracePointContext) -> Result<u32, i64> {
 /// offset 32: int addrlen
 #[tracepoint(category = "syscalls", name = "sys_enter_connect")]
 pub fn wardknox_connect(ctx: TracePointContext) -> u32 {
-    if kill_switch_active() {
-        return 0;
-    }
+    // Always observe — KILL_SWITCH only pauses enforcement, never detection.
     match try_connect(&ctx) {
         Ok(ret) => ret,
         Err(_) => 0,
@@ -239,9 +237,7 @@ fn try_connect(ctx: &TracePointContext) -> Result<u32, i64> {
 /// offset 16: uid_t uid
 #[tracepoint(category = "syscalls", name = "sys_enter_setuid")]
 pub fn wardknox_setuid(ctx: TracePointContext) -> u32 {
-    if kill_switch_active() {
-        return 0;
-    }
+    // Always observe — KILL_SWITCH only pauses enforcement, never detection.
     match try_setuid(&ctx) {
         Ok(ret) => ret,
         Err(_) => 0,

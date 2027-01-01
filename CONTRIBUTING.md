@@ -57,7 +57,8 @@ Shared kernel/userspace `#[repr(C)]` event types live in `crates/sensor-linux-eb
 Keep new eBPF hooks verifier-friendly on kernels 5.8+:
 - Stay well under the **512-byte BPF stack limit**: stage large structs in a `PerCpuArray` scratch map and write directly into `RingBufEntry::as_mut_ptr()`.
 - Avoid nested variable-length byte-copy loops (which can exceed the **1,000,000 instruction** verifier limit); prefer fixed-size slots (e.g., `ev.args` uses four 64-byte slots joined in userspace).
-- Use bounded `while` loops rather than iterators for fixed-array checks, and honor the `KILL_SWITCH` BPF array map.
+- Use bounded `while` loops rather than iterators for fixed-array checks, and keep `KILL_SWITCH` strictly on inline BPF LSM enforcement hooks (never silence detection/observability tracepoints).
+- In `sys_enter_execve`, `bpf_get_current_comm()` is the pre-exec caller name; derive `process_name` in userspace from `filename`'s basename first (preserving `caller_comm` separately).
 - See [crates/sensor-linux-ebpf/README.md](crates/sensor-linux-ebpf/README.md) for build and BPF LSM notes.
 
 ### Pull Request Guidelines
