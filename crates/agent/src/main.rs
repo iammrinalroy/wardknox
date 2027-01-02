@@ -768,7 +768,13 @@ async fn run_daemon(cfg: AgentConfig) -> Result<()> {
                 let refs: Vec<&Path> = cfg.web_roots.iter().map(|p| p.as_path()).collect();
                 for finding in platform_posture(&cfg.agent_id, &refs) {
                     let matches = engine.evaluate(&finding);
-                    let _ = spool.enqueue(&sanitize_event_for_egress(finding));
+                    // Keep the raw posture event at Info when a rule already matches it
+                    // so we never create both a `sensor_alert` and a `RuleMatch` incident.
+                    let mut raw = sanitize_event_for_egress(finding);
+                    if !matches.is_empty() {
+                        raw.severity = Severity::Info;
+                    }
+                    let _ = spool.enqueue(&raw);
                     for m in matches {
                         let mut f = BTreeMap::new();
                         f.insert("rule_id".into(), m.rule_id);

@@ -42,9 +42,12 @@ detection:
           - fusermount
           - fusermount3
           - dbus-daemon-launch-helper
+          - dbus-daemon-lau
           - polkit-agent-helper-1
+          - polkit-agent-he
           - systemd
           - systemd-userwork
+          - systemd-userwor
           - ssh-keysign
         not: true
 remediation: Inspect the process executable path, parent process chain, and recent auth logs to confirm whether the elevation was authorized.

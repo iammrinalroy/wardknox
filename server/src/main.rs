@@ -1179,11 +1179,10 @@ async fn ingest_events(
                 "eBPF privilege escalation attempt:%".into()
             }
         } else if rule_id == "crypto-miner-network" {
-            if let Some(port) = evt.field("dst_port").filter(|s| !s.is_empty()) {
-                format!("%mining pool%:{port}%")
-            } else {
-                evt.summary.clone()
-            }
+            // Collapse eBPF RuleMatch ("Outbound Connection to Mining Pool Port") and
+            // /proc/net/tcp ("Established outbound connection to suspected mining pool port ...")
+            // onto one open/investigating incident per agent.
+            "%".into()
         } else {
             evt.summary.clone()
         };

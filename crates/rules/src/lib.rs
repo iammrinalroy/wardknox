@@ -532,7 +532,15 @@ detection:
         ));
         assert!(matches.iter().any(|m| m.rule_id == "ebpf-privesc-setuid"));
 
-        for benign in ["sshd-auth", "logrotate", "sudo", "unix_chkpwd"] {
+        for benign in [
+            "sshd-auth",
+            "logrotate",
+            "sudo",
+            "unix_chkpwd",
+            "dbus-daemon-lau",
+            "polkit-agent-he",
+            "systemd-userwor",
+        ] {
             let mut ok_suid = BTreeMap::new();
             ok_suid.insert("source".into(), "ebpf".into());
             ok_suid.insert("process_name".into(), benign.into());
@@ -555,15 +563,29 @@ detection:
         }
 
         let mut posture = BTreeMap::new();
-        posture.insert("finding_type".into(), "ssh_permit_root_login".into());
+        posture.insert("finding_type".into(), "exposed_env".into());
         assert!(engine
             .evaluate(&SecurityEvent::new(
                 "a1",
                 "linux",
                 EventCategory::Posture,
                 Severity::High,
-                "SSH PermitRootLogin is set to yes",
+                "Exposed .env detected at /var/www/html/.env",
                 posture,
+            ))
+            .iter()
+            .any(|m| m.rule_id == "vibe-coded-exposure"));
+
+        let mut ssh_root = BTreeMap::new();
+        ssh_root.insert("finding_type".into(), "ssh_permit_root_login".into());
+        assert!(!engine
+            .evaluate(&SecurityEvent::new(
+                "a1",
+                "linux",
+                EventCategory::Posture,
+                Severity::High,
+                "SSH PermitRootLogin is set to yes",
+                ssh_root,
             ))
             .iter()
             .any(|m| m.rule_id == "vibe-coded-exposure"));
