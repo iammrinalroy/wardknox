@@ -24,5 +24,9 @@ detection:
       - field: finding_type
         equals: "ssh_password_auth_enabled"
       - field: finding_type
+        equals: "ssh_permit_root_login"
+      - field: finding_type
+        equals: "world_writable_web_root"
+      - field: finding_type
         equals: "missing_tls"
 remediation: Remove secret files from public web roots, rotate leaked credentials immediately, and bind databases to localhost or private VPC interfaces.

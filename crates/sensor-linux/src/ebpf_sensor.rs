@@ -147,11 +147,8 @@ pub fn ebpf_event_to_security_event(agent_id: &str, raw: &EbpfEvent) -> Option<S
         if mining_port {
             fields.insert("rule_id".into(), "crypto-miner-network".into());
         }
-        let sev = if mining_port {
-            Severity::High
-        } else {
-            Severity::Info
-        };
+        // Keep raw eBPF events at Info so `RuleEngine` (`crypto-miner-network.yaml`) is the
+        // single source of truth — avoids double-reporting raw `sensor_alert` + `RuleMatch`.
         let summary = if mining_port {
             format!(
                 "eBPF outbound connection to suspected mining pool {dst_ip}:{} by {comm}",
@@ -164,7 +161,7 @@ pub fn ebpf_event_to_security_event(agent_id: &str, raw: &EbpfEvent) -> Option<S
             agent_id,
             "linux",
             EventCategory::Network,
-            sev,
+            Severity::Info,
             summary,
             fields,
         ));
@@ -179,11 +176,13 @@ pub fn ebpf_event_to_security_event(agent_id: &str, raw: &EbpfEvent) -> Option<S
         fields.insert("current_uid".into(), ev.current_uid.to_string());
         fields.insert("target_uid".into(), ev.target_uid.to_string());
         fields.insert("source".into(), "ebpf".into());
+        // Keep raw eBPF setuid events at Info so `ebpf-privesc-setuid.yaml` (with its allowlist)
+        // is the single source of truth — eliminates duplicate `sensor_alert` incidents & token burn.
         return Some(SecurityEvent::new(
             agent_id,
             "linux",
             EventCategory::Auth,
-            Severity::High,
+            Severity::Info,
             format!(
                 "eBPF privilege escalation attempt: {comm} (pid={}) setuid {} -> {}",
                 ev.tgid, ev.current_uid, ev.target_uid
@@ -397,7 +396,8 @@ mod tests {
         });
         let mapped_conn = ebpf_event_to_security_event("agent-1", &conn_ev).unwrap();
         assert_eq!(mapped_conn.category, EventCategory::Network);
-        assert_eq!(mapped_conn.severity, Severity::High);
+        assert_eq!(mapped_conn.severity, Severity::Info);
+        assert_eq!(mapped_conn.field("rule_id"), Some("crypto-miner-network"));
         assert_eq!(mapped_conn.field("dst_ip"), Some("203.0.113.5"));
 
         let setuid_ev = EbpfEvent::from_setuid(SetuidEvent {
@@ -410,6 +410,6 @@ mod tests {
         });
         let mapped_uid = ebpf_event_to_security_event("agent-1", &setuid_ev).unwrap();
         assert_eq!(mapped_uid.category, EventCategory::Auth);
-        assert_eq!(mapped_uid.severity, Severity::High);
+        assert_eq!(mapped_uid.severity, Severity::Info);
     }
 }

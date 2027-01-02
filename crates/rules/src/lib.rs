@@ -519,6 +519,7 @@ detection:
 
         let mut privesc = BTreeMap::new();
         privesc.insert("source".into(), "ebpf".into());
+        privesc.insert("process_name".into(), "pwn".into());
         privesc.insert("current_uid".into(), "1000".into());
         privesc.insert("target_uid".into(), "0".into());
         let matches = engine.evaluate(&SecurityEvent::new(
@@ -530,6 +531,42 @@ detection:
             privesc,
         ));
         assert!(matches.iter().any(|m| m.rule_id == "ebpf-privesc-setuid"));
+
+        for benign in ["sshd-auth", "logrotate", "sudo", "unix_chkpwd"] {
+            let mut ok_suid = BTreeMap::new();
+            ok_suid.insert("source".into(), "ebpf".into());
+            ok_suid.insert("process_name".into(), benign.into());
+            ok_suid.insert("current_uid".into(), "986".into());
+            ok_suid.insert("target_uid".into(), "0".into());
+            assert!(
+                !engine
+                    .evaluate(&SecurityEvent::new(
+                        "a1",
+                        "linux",
+                        EventCategory::Auth,
+                        Severity::Info,
+                        "setuid",
+                        ok_suid,
+                    ))
+                    .iter()
+                    .any(|m| m.rule_id == "ebpf-privesc-setuid"),
+                "expected {benign} to be allowlisted"
+            );
+        }
+
+        let mut posture = BTreeMap::new();
+        posture.insert("finding_type".into(), "ssh_permit_root_login".into());
+        assert!(engine
+            .evaluate(&SecurityEvent::new(
+                "a1",
+                "linux",
+                EventCategory::Posture,
+                Severity::High,
+                "SSH PermitRootLogin is set to yes",
+                posture,
+            ))
+            .iter()
+            .any(|m| m.rule_id == "vibe-coded-exposure"));
 
         let mut pool = BTreeMap::new();
         pool.insert("dst_port".into(), "3333".into());

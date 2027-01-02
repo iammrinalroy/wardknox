@@ -9,7 +9,7 @@ mitre_attack:
   - T1068
 platforms:
   - linux
-description: Detects non-root processes invoking setuid(0) via real-time eBPF tracepoints. Legitimate setuid binaries (e.g. sudo, passwd) can trigger this—baseline before enforcing.
+description: Detects unexpected (non-allowlisted) non-root processes invoking setuid(0) via real-time eBPF tracepoints.
 detection:
   category: auth
   match:
@@ -20,5 +20,31 @@ detection:
         equals: "0"
       - field: current_uid
         equals: "0"
+        not: true
+      - field: process_name
+        in:
+          - sshd
+          - sshd-auth
+          - sshd-session
+          - unix_chkpwd
+          - sudo
+          - su
+          - passwd
+          - chsh
+          - chfn
+          - newgrp
+          - crontab
+          - cron
+          - logrotate
+          - pkexec
+          - mount
+          - umount
+          - fusermount
+          - fusermount3
+          - dbus-daemon-launch-helper
+          - polkit-agent-helper-1
+          - systemd
+          - systemd-userwork
+          - ssh-keysign
         not: true
 remediation: Inspect the process executable path, parent process chain, and recent auth logs to confirm whether the elevation was authorized.

@@ -1160,8 +1160,8 @@ async fn ingest_events(
         }
 
         // Group repeating open/investigating alerts smartly.
-        // For resource-exhaustion-anomaly, titles include fluctuating CPU% / MB numbers,
-        // so match by (agent_id, rule_id, process_name) instead of exact title text.
+        // Normalize fluctuating numbers (CPU%/MB, PIDs, ephemeral IPs) so repeated events
+        // collapse onto ONE incident instead of spawning duplicate LLM investigations.
         let group_title_pattern: String = if rule_id == "resource-exhaustion-anomaly" {
             if let Some(proc_name) = evt.field("process_name").filter(|s| !s.is_empty()) {
                 format!("Runaway process '{proc_name}'%")
@@ -1169,6 +1169,18 @@ async fn ingest_events(
                 "Sustained high system CPU%".into()
             } else if evt.summary.starts_with("Sustained high system memory") {
                 "Sustained high system memory%".into()
+            } else {
+                evt.summary.clone()
+            }
+        } else if evt.summary.starts_with("eBPF privilege escalation attempt: ") {
+            if let Some(proc_name) = evt.field("process_name").filter(|s| !s.is_empty()) {
+                format!("eBPF privilege escalation attempt: {proc_name} (pid=%")
+            } else {
+                "eBPF privilege escalation attempt:%".into()
+            }
+        } else if rule_id == "crypto-miner-network" {
+            if let Some(port) = evt.field("dst_port").filter(|s| !s.is_empty()) {
+                format!("%mining pool%:{port}%")
             } else {
                 evt.summary.clone()
             }
@@ -1278,15 +1290,55 @@ async fn ingest_events(
         let bg_agent_id = agent_id.clone();
         let bg_hostname = hostname.clone();
         let bg_evt = evt.clone();
+        let bg_rule_id = rule_id.clone();
         tokio::spawn(async move {
-            let triage = triage_with_llm(
+        // Smart LLM gating: self-explanatory alerts (static posture findings) send an
+        // immediate email alert with 0 LLM tokens; routine brute-force/scanner alerts skip
+        // expensive multi-round auto-investigation.
+        let skip_llm = matches!(bg_evt.category, agent_core::EventCategory::Posture)
+            || matches!(
+                bg_rule_id.as_str(),
+                "vibe-coded-exposure"
+            )
+            || bg_evt.summary.starts_with("SSH PermitRootLogin")
+            || bg_evt.summary.starts_with("SSH PasswordAuthentication")
+            || bg_evt.summary.starts_with("Web root ")
+            || bg_evt.summary.starts_with("Exposed ");
+        let skip_auto_investigate = skip_llm
+            || matches!(
+                bg_rule_id.as_str(),
+                "brute-force-ssh-rdp" | "bot-web-attack"
+            );
+
+        let triage = if skip_llm {
+            LlmTriageResult {
+                summary: format!(
+                    "Deterministic alert on {bg_hostname} ({}): {}. Review configuration or access logs directly (LLM skipped to avoid unnecessary token spend).",
+                    bg_evt.platform, bg_evt.summary
+                ),
+                confidence: 0.9,
+                mitre: Vec::new(),
+                actions: vec!["observe".into()],
+                needs_human: true,
+                provider_used: "deterministic-skip-llm".into(),
+                provider: "deterministic".into(),
+                model: "none".into(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 0,
+                estimated_cost_usd: 0.0,
+            }
+        } else {
+            triage_with_llm(
                 &bg_state.http,
                 &bg_state.llm_url(),
                 &bg_inc_id,
                 &bg_hostname,
                 &bg_evt,
             )
-            .await;
+            .await
+        };
 
             let _ = sqlx::query(
                 "UPDATE incidents
@@ -1335,8 +1387,9 @@ async fn ingest_events(
             }
 
             let (auto_inv, min_inv_sev, _) = bg_state.investigation_cfg();
-            let will_auto_investigate =
-                auto_inv && severity_at_least(bg_evt.severity.as_str(), &min_inv_sev);
+            let will_auto_investigate = auto_inv
+                && !skip_auto_investigate
+                && severity_at_least(bg_evt.severity.as_str(), &min_inv_sev);
 
             if will_auto_investigate {
                 // Send ONE complete email (the finished AI Investigation Report) instead of
